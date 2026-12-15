@@ -109,25 +109,6 @@ CHILD_CHANNEL_IDS_3 = [
 
 CONFIG_PATH = Path(__file__).resolve().parent / "friend_runtime_config.json"
 DB_PATH = Path(__file__).resolve().parent / "friend_state.db"
-MONGO_URI = (
-    os.getenv("FRIEND_MONGO_URI")
-    or os.getenv("MONGO_URI")
-    or os.getenv("MONGODB_URI")
-    or ""
-).strip()
-
-_mongo_collection = None
-if MONGO_URI:
-    try:
-        from pymongo import MongoClient
-
-        _mongo_client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
-        _mongo_db = _mongo_client.get_default_database() if "/" in MONGO_URI.split("://", 1)[-1].split("?")[0] and MONGO_URI.split("://", 1)[-1].split("?")[0].split("/", 1)[1] else _mongo_client["diskwala_friend_bot"]
-        _mongo_collection = _mongo_db["bot_config"]
-        print("Connected to MongoDB for zero-data-loss persistence")
-    except Exception as mongo_err:
-        print(f"MongoDB init failed, falling back to SQLite/JSON: {mongo_err}")
-        _mongo_collection = None
 
 DEFAULT_RUNTIME_CONFIG = {
     "source_channels": {
@@ -259,18 +240,7 @@ def _save_to_sqlite(data):
 def load_runtime_config():
     global runtime_config
 
-    loaded = None
-    if _mongo_collection is not None:
-        try:
-            doc = _mongo_collection.find_one({"_id": "runtime_config"})
-            if doc and isinstance(doc.get("data"), dict):
-                loaded = doc["data"]
-                print("Loaded friend bot config from MongoDB")
-        except Exception as mongo_err:
-            print(f"MongoDB load failed: {mongo_err}")
-
-    if loaded is None:
-        loaded = _load_from_sqlite()
+    loaded = _load_from_sqlite()
 
     if loaded is None and CONFIG_PATH.is_file():
         try:
@@ -340,16 +310,6 @@ def load_runtime_config():
 
 
 def save_runtime_config():
-    if _mongo_collection is not None:
-        try:
-            _mongo_collection.update_one(
-                {"_id": "runtime_config"},
-                {"$set": {"data": runtime_config}},
-                upsert=True,
-            )
-        except Exception as mongo_err:
-            print(f"MongoDB save failed: {mongo_err}")
-
     _save_to_sqlite(runtime_config)
 
     try:
@@ -951,6 +911,46 @@ async def start(event):
         )
     else:
         await event.respond("Bot is active and running.")
+
+
+@bot.on(events.NewMessage(pattern=r"^/backup$"))
+async def backup_cmd(event):
+    if not is_admin(event.sender_id):
+        return
+    save_runtime_config()
+    await event.respond(
+        "💾 **Backup Config** — reply `/restore` to this file anytime to restore all sets, channels & IDs.",
+        file=str(CONFIG_PATH),
+        parse_mode="md",
+    )
+
+
+@bot.on(events.NewMessage(pattern=r"^/restore$"))
+async def restore_cmd(event):
+    if not is_admin(event.sender_id):
+        return
+    reply = await event.get_reply_message()
+    if not reply:
+        await event.respond("Reply `/restore` to a `/backup` JSON file.")
+        return
+
+    try:
+        if reply.document:
+            raw_bytes = await reply.download_media(bytes)
+            loaded = json.loads(raw_bytes.decode("utf-8"))
+        elif reply.text:
+            loaded = json.loads(reply.text)
+        else:
+            await event.respond("No JSON config found in replied message.")
+            return
+
+        _save_to_sqlite(loaded)
+        with open(CONFIG_PATH, "w", encoding="utf-8") as cfg_file:
+            json.dump(loaded, cfg_file, indent=2)
+        load_runtime_config()
+        await event.respond("✅ Config restored from backup! Use /status or /admin to verify.")
+    except Exception as restore_err:
+        await event.respond(f"❌ Restore failed: {restore_err}")
 
 
 @bot.on(events.NewMessage(pattern=r"^/help$"))
