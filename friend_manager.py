@@ -31,7 +31,7 @@ load_dotenv(Path(__file__).resolve().parent / ".env")
 # Friend (Biswajit Puhan) Credentials with robust fallbacks
 API_ID = int(os.getenv("FRIEND_API_ID") or os.getenv("API_ID") or 33637623)
 API_HASH = os.getenv("FRIEND_API_HASH") or os.getenv("API_HASH") or "c8da4152b78f9c26e584c15c5cd50c29"
-BOT_TOKEN = os.getenv("FRIEND_BOT_TOKEN") or "9044225620:AAG0Vzs_n8Fpj78tdCvFGOz2BIO9MagqBi8"
+BOT_TOKEN = os.getenv("FRIEND_BOT_TOKEN") or os.getenv("BOT_TOKEN") or "9044225620:AAG0Vzs_n8Fpj78tdCvFGOz2BIO9MagqBi8"
 
 def parse_admin_ids(*sources):
     """Parse comma, semicolon or whitespace-separated admin IDs from strings/numbers."""
@@ -50,6 +50,10 @@ def parse_admin_ids(*sources):
 # Supports multiple admin IDs e.g. "8843461167,6796879431"
 ADMIN_USER_IDS = parse_admin_ids(
     os.getenv("FRIEND_ADMIN_ID"),
+    os.getenv("FRIEND_ADMIN_IDS"),
+    os.getenv("ADMIN_ID"),
+    os.getenv("ADMIN_USER_ID"),
+    os.getenv("ADMIN_USER_IDS"),
     os.getenv("LOG_USER_ID"),
     "8843461167, 6796879431"
 )
