@@ -170,6 +170,34 @@ DEFAULT_CHANNEL_TITLES = {
 
 DB_PATH = Path(__file__).resolve().parent / "bot_state.db"
 
+MONGO_URI = (
+    os.getenv("MANAGER_MONGO_URI")
+    or os.getenv("MONGO_URI")
+    or os.getenv("MONGODB_URI")
+    or os.getenv("DATABASE_URI")
+    or ""
+).strip()
+MONGO_DB_NAME = (os.getenv("MONGO_DB_NAME") or "diskwala_manager_bot").strip()
+
+_mongo_pipelines = None
+_mongo_titles = None
+if MONGO_URI:
+    try:
+        from pymongo import MongoClient
+
+        _mongo_client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
+        _uri_after_scheme = MONGO_URI.split("://", 1)[-1].split("?", 1)[0]
+        _has_default_db = "/" in _uri_after_scheme and bool(_uri_after_scheme.split("/", 1)[1])
+        _mongo_db = _mongo_client.get_default_database() if _has_default_db else _mongo_client[MONGO_DB_NAME]
+        _mongo_client.admin.command("ping")
+        _mongo_pipelines = _mongo_db["pipelines"]
+        _mongo_titles = _mongo_db["channel_titles"]
+        print(f"Connected to MongoDB ({_mongo_db.name}) for persistent state")
+    except Exception as mongo_err:
+        print(f"MongoDB init failed, falling back to local SQLite: {mongo_err}")
+        _mongo_pipelines = None
+        _mongo_titles = None
+
 # Consecutive missing message ids fallback limit if source end cannot be queried.
 SOURCE_ID_MISS_LIMIT = 150
 
@@ -217,7 +245,8 @@ def home():
 
 
 def run_web():
-    app.run(host="0.0.0.0", port=8080)
+    port = int(os.getenv("PORT") or 8080)
+    app.run(host="0.0.0.0", port=port)
 
 # ---------------- UTIL ----------------
 
@@ -245,8 +274,28 @@ def _db_connect():
     return conn
 
 
+def _pipeline_doc_from_state(pk, st):
+    return {
+        "_id": str(pk),
+        "pipeline_key": str(pk),
+        "source_channel_id": int(st["source_channel_id"]),
+        "channels": [int(c) for c in st["channels"]],
+        "disabled": [int(c) for c in st["disabled"]],
+        "interval_minutes": int(st["interval_minutes"]),
+        "post_qty": int(st["post_qty"]),
+        "start_msg_id": st["start_msg_id"],
+        "current_msg_id": st["current_msg_id"],
+        "last_posted_id": st["last_posted_id"],
+        "footer_text": str(st["footer_text"]),
+        "button_text": str(st["button_text"]),
+        "button_url": str(st["button_url"]),
+        "link_filter": str(st["link_filter"] or DEFAULT_LINK_FILTER),
+        "is_running": bool(st["is_running"]),
+    }
+
+
 def init_db_and_load():
-    """Initialize SQLite DB, seed missing sets/titles, and load state into memory."""
+    """Initialize MongoDB (primary, if configured) + SQLite cache, seed missing sets/titles, and load state."""
     global PIPELINE_STATE, CHANNEL_TITLES
 
     with _db_connect() as conn:
@@ -354,10 +403,69 @@ def init_db_and_load():
             for row in conn.execute("SELECT channel_id, title FROM channel_titles").fetchall()
         }
 
+    # If MongoDB is configured, prefer MongoDB docs (and seed missing ones into MongoDB)
+    if _mongo_pipelines is not None and _mongo_titles is not None:
+        try:
+            mongo_docs = {
+                str(doc["_id"]): doc
+                for doc in _mongo_pipelines.find({})
+            }
+            for pk in PIPELINE_KEYS:
+                if pk in mongo_docs:
+                    doc = mongo_docs[pk]
+                    PIPELINE_STATE[pk] = {
+                        "source_channel_id": int(doc["source_channel_id"]),
+                        "channels": [int(c) for c in doc.get("channels", [])],
+                        "disabled": [int(c) for c in doc.get("disabled", [])],
+                        "interval_minutes": int(doc["interval_minutes"]),
+                        "post_qty": int(doc["post_qty"]),
+                        "start_msg_id": doc.get("start_msg_id"),
+                        "current_msg_id": doc.get("current_msg_id"),
+                        "last_posted_id": doc.get("last_posted_id"),
+                        "footer_text": str(doc.get("footer_text", DEFAULT_FOOTER)),
+                        "button_text": str(doc.get("button_text", DEFAULT_BUTTON_TEXT)),
+                        "button_url": str(doc.get("button_url", DEFAULT_BUTTON_URL)),
+                        "link_filter": str(doc.get("link_filter") or DEFAULT_LINK_FILTER),
+                        "is_running": bool(doc.get("is_running", False)),
+                    }
+                else:
+                    # First-time seed into MongoDB from local/default state
+                    _mongo_pipelines.replace_one(
+                        {"_id": pk},
+                        _pipeline_doc_from_state(pk, PIPELINE_STATE[pk]),
+                        upsert=True,
+                    )
+
+            mongo_titles = {
+                str(doc["_id"]): str(doc["title"])
+                for doc in _mongo_titles.find({})
+                if doc.get("title")
+            }
+            for ch_id, title in CHANNEL_TITLES.items():
+                if ch_id not in mongo_titles:
+                    _mongo_titles.replace_one(
+                        {"_id": ch_id},
+                        {"_id": ch_id, "title": title},
+                        upsert=True,
+                    )
+            CHANNEL_TITLES.update(mongo_titles)
+            print(f"Loaded {len(PIPELINE_KEYS)} pipelines & {len(CHANNEL_TITLES)} channel titles from MongoDB")
+        except Exception as mongo_err:
+            print(f"MongoDB load failed, using SQLite state: {mongo_err}")
+
 
 def save_pipeline_to_db(pipeline_key):
     pk = str(pipeline_key)
     st = PIPELINE_STATE[pk]
+    if _mongo_pipelines is not None:
+        try:
+            _mongo_pipelines.replace_one(
+                {"_id": pk},
+                _pipeline_doc_from_state(pk, st),
+                upsert=True,
+            )
+        except Exception as mongo_err:
+            print(f"MongoDB save failed for pipeline {pk}: {mongo_err}")
     try:
         with _db_connect() as conn:
             conn.execute(
@@ -402,12 +510,22 @@ def save_pipeline_to_db(pipeline_key):
 
 def save_channel_title_to_db(channel_id, title):
     key = str(channel_id)
-    CHANNEL_TITLES[key] = str(title)
+    title_str = str(title)
+    CHANNEL_TITLES[key] = title_str
+    if _mongo_titles is not None:
+        try:
+            _mongo_titles.replace_one(
+                {"_id": key},
+                {"_id": key, "title": title_str},
+                upsert=True,
+            )
+        except Exception as mongo_err:
+            print(f"MongoDB title save failed for {key}: {mongo_err}")
     try:
         with _db_connect() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO channel_titles (channel_id, title) VALUES (?, ?)",
-                (key, str(title)),
+                (key, title_str),
             )
             conn.commit()
     except sqlite3.Error as db_err:
