@@ -114,6 +114,31 @@ CHILD_CHANNEL_IDS_3 = [
 CONFIG_PATH = Path(__file__).resolve().parent / "friend_runtime_config.json"
 DB_PATH = Path(__file__).resolve().parent / "friend_state.db"
 
+MONGO_URI = (
+    os.getenv("FRIEND_MONGO_URI")
+    or os.getenv("MONGO_URI")
+    or os.getenv("MONGODB_URI")
+    or os.getenv("DATABASE_URI")
+    or ""
+).strip()
+MONGO_DB_NAME = (os.getenv("FRIEND_MONGO_DB_NAME") or "diskwala_friend_bot").strip()
+
+_mongo_collection = None
+if MONGO_URI:
+    try:
+        from pymongo import MongoClient
+
+        _mongo_client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
+        _uri_after_scheme = MONGO_URI.split("://", 1)[-1].split("?", 1)[0]
+        _has_default_db = "/" in _uri_after_scheme and bool(_uri_after_scheme.split("/", 1)[1])
+        _mongo_db = _mongo_client.get_default_database() if _has_default_db else _mongo_client[MONGO_DB_NAME]
+        _mongo_client.admin.command("ping")
+        _mongo_collection = _mongo_db["bot_config"]
+        print(f"Connected to MongoDB ({_mongo_db.name}) for persistent state")
+    except Exception as mongo_err:
+        print(f"MongoDB init failed, falling back to SQLite/JSON: {mongo_err}")
+        _mongo_collection = None
+
 DEFAULT_RUNTIME_CONFIG = {
     "source_channels": {
         "1": DEFAULT_SOURCE_CHANNEL_ID_1,
@@ -244,7 +269,18 @@ def _save_to_sqlite(data):
 def load_runtime_config():
     global runtime_config
 
-    loaded = _load_from_sqlite()
+    loaded = None
+    if _mongo_collection is not None:
+        try:
+            doc = _mongo_collection.find_one({"_id": "runtime_config"})
+            if doc and isinstance(doc.get("data"), dict):
+                loaded = doc["data"]
+                print("Loaded friend bot config from MongoDB")
+        except Exception as mongo_err:
+            print(f"MongoDB load failed, falling back to SQLite/JSON: {mongo_err}")
+
+    if loaded is None:
+        loaded = _load_from_sqlite()
 
     if loaded is None and CONFIG_PATH.is_file():
         try:
@@ -314,6 +350,16 @@ def load_runtime_config():
 
 
 def save_runtime_config():
+    if _mongo_collection is not None:
+        try:
+            _mongo_collection.update_one(
+                {"_id": "runtime_config"},
+                {"$set": {"data": runtime_config}},
+                upsert=True,
+            )
+        except Exception as mongo_err:
+            print(f"MongoDB save failed: {mongo_err}")
+
     _save_to_sqlite(runtime_config)
 
     try:
@@ -948,6 +994,15 @@ async def restore_cmd(event):
             await event.respond("No JSON config found in replied message.")
             return
 
+        if _mongo_collection is not None:
+            try:
+                _mongo_collection.update_one(
+                    {"_id": "runtime_config"},
+                    {"$set": {"data": loaded}},
+                    upsert=True,
+                )
+            except Exception as mongo_err:
+                print(f"MongoDB restore save failed: {mongo_err}")
         _save_to_sqlite(loaded)
         with open(CONFIG_PATH, "w", encoding="utf-8") as cfg_file:
             json.dump(loaded, cfg_file, indent=2)
